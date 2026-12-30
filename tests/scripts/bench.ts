@@ -22,9 +22,10 @@
  * lower / paint / fonts (see packages/gofish-graphics/src/ast/perf.ts).
  *
  * Usage:
- *   tsx scripts/bench.ts [mode] [--filter <substr>] [--quick]
+ *   tsx scripts/bench.ts [mode] [--filter <substr>] [--quick] [--max-n <count>]
  *     mode: all (default) | synthetic | examples-js | examples-py
  *     --quick: tiny sweeps / few examples for a local smoke test
+ *     --max-n: upper bound for synthetic count families (nest depths unchanged)
  */
 
 import {
@@ -53,6 +54,10 @@ import {
   geomean,
   type StaticServer,
 } from "./ruler";
+import {
+  parseBenchArgs,
+  syntheticSweep as planSyntheticSweep,
+} from "./bench-sweep";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -84,34 +89,19 @@ const PASS_LABELS = [
 // reported as its own per-pass label.
 const ENGINE_PASS_LABELS = PASS_LABELS.filter((l) => l !== "fonts");
 
-const argv = process.argv.slice(2);
-const QUICK = argv.includes("--quick");
-const filterIdx = argv.indexOf("--filter");
-// Parse positionally: exclude the --filter value by index (a filter like `Bar`
-// must not be mistaken for the MODE). Lowercase only for matching.
-const filterValueIdx = filterIdx >= 0 ? filterIdx + 1 : -1;
-const FILTER = filterIdx >= 0 ? argv[filterValueIdx] : undefined;
+const args = parseBenchArgs(process.argv.slice(2));
+const QUICK = args.quick;
+const FILTER = args.filter;
 const FILTER_LC = FILTER?.toLowerCase();
-const abDirIdx = argv.indexOf("--ab-dir");
-const abOutIdx = argv.indexOf("--ab-out");
-const rulerIdx = argv.indexOf("--ruler");
-// Flag values must not be parsed as the positional MODE.
-const flagValueIdxs = new Set(
-  [filterIdx, abDirIdx, abOutIdx, rulerIdx]
-    .filter((i) => i >= 0)
-    .map((i) => i + 1)
-);
-const MODE =
-  argv.find((a, i) => !a.startsWith("--") && !flagValueIdxs.has(i)) ?? "all";
+const MODE = args.mode;
 
 // --ruler <dir>: hermetic reference workload measured in the same browser (any
 // mode). --ab-dir <path>: base checkout to interleave HEAD/base against, one
 // sample each alternating within the same loop (synthetic mode). --ab-out:
 // where the base results.json lands.
-const RULER_DIR = rulerIdx >= 0 ? argv[rulerIdx + 1] : undefined;
-const AB_DIR = abDirIdx >= 0 ? argv[abDirIdx + 1] : undefined;
-const AB_OUT =
-  abOutIdx >= 0 ? argv[abOutIdx + 1] : join(OUT_DIR, "results-base.json");
+const RULER_DIR = args.rulerDir;
+const AB_DIR = args.abDir;
+const AB_OUT = args.abOut ?? join(OUT_DIR, "results-base.json");
 
 // Sampling discipline: a couple of warmups (JIT, font load), then time-budgeted
 // adaptive measurement — keep sampling until the budget elapses or we hit the
@@ -121,11 +111,6 @@ const MEASURE_BUDGET_MS = QUICK ? 300 : 1500;
 const MEASURE_MIN = QUICK ? 2 : 4;
 const MEASURE_MAX = 20;
 
-// Synthetic sweep. Capped to keep the DOM/paint from OOMing.
-const COUNT_NS = QUICK
-  ? [10, 100, 1000]
-  : [10, 30, 100, 300, 1000, 3000, 10000, 30000];
-const NEST_DEPTHS = QUICK ? [2, 8] : [1, 2, 4, 8, 16, 32, 64, 128];
 // A measured render slower than this ends its synthetic family: the point is
 // healthy but too slow to sample further, and the asymptote is already caught.
 const PER_RENDER_CEILING_MS = 20_000;
@@ -878,19 +863,8 @@ function openBenchRunner(context: BrowserContext, port: number, tag?: string) {
 }
 
 /** The (family, n) sweep points, in order — shared by the plain and A/B paths. */
-function syntheticSweep(families: { count: string[]; nest: boolean }): {
-  family: string;
-  n: number;
-}[] {
-  const out: { family: string; n: number }[] = [];
-  const countFamilies = FILTER_LC
-    ? families.count.filter((f) => f.includes(FILTER_LC))
-    : families.count;
-  for (const family of countFamilies)
-    for (const n of COUNT_NS) out.push({ family, n });
-  if (families.nest && (!FILTER_LC || "nest".includes(FILTER_LC)))
-    for (const depth of NEST_DEPTHS) out.push({ family: "nest", n: depth });
-  return out;
+function syntheticSweep(families: { count: string[]; nest: boolean }) {
+  return planSyntheticSweep(families, args);
 }
 
 type SyntheticRun = { points: SyntheticPoint[]; skipped: SkippedPoint[] };
@@ -1213,6 +1187,8 @@ type BenchResults = {
     // Best-effort Python dep versions; present only when the Python leg ran.
     pythonDeps?: Record<string, string>;
     quick: boolean;
+    // Present only when the synthetic count grid is explicitly capped.
+    maxN?: number;
     // Whether the instrumented production bundle (dist-bench) was benched; false
     // means the dev-mode source alias (SolidJS dev build) was used as fallback.
     prodBuild: boolean;
@@ -1351,6 +1327,7 @@ async function main() {
       playwright: playwrightVersion(),
       ...(wantPy ? { pythonDeps: pythonDeps() } : {}),
       quick: QUICK,
+      ...(args.maxN === undefined ? {} : { maxN: args.maxN }),
       prodBuild,
       sampling: {
         warmup: WARMUP,

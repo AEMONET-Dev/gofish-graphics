@@ -38,9 +38,10 @@ on:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    # Good full runs on main take 100-125 min and PR runs about 10 min; a hung
-    # run otherwise sits until the 6h default. 180 min leaves headroom for a
-    # slow runner without letting a hang burn the whole day.
+    # Full runs on main take 100-125 min; PR runs cap count families at 10000
+    # to avoid the longest synthetic points. A hung run otherwise sits until
+    # the 6h default. 180 min leaves headroom for a slow runner without letting
+    # a hang burn the whole day.
     timeout-minutes: 180
     permissions:
       contents: write # push to the benchmarks data branch on main
@@ -65,6 +66,9 @@ jobs:
         with:
           node-version: 26
           cache: pnpm
+
+      - name: Test synthetic sweep planning
+        run: node --test tests/scripts/bench-sweep.test.ts
 
       # Python is only exercised by the ecological examples-py leg, which runs on
       # main pushes and manual dispatch — never on PRs (synthetic-only there).
@@ -132,18 +136,19 @@ jobs:
           echo "ready=true" >> "$GITHUB_OUTPUT"
           echo "Base worktree ready for interleaved A/B."
 
-      # PR leg: a single interleaved synthetic pass. bench.ts spawns the base
-      # harness from --ab-dir and interleaves HEAD/base samples, writing the base
-      # results to --ab-out (which bench-report.ts picks up via --base below).
+      # PR leg: a single interleaved synthetic pass, capped at 10000. bench.ts
+      # spawns the base harness from --ab-dir and interleaves HEAD/base samples,
+      # writing the base results to --ab-out (which bench-report.ts picks up
+      # via --base below).
       - name: Run benchmarks — interleaved synthetic A/B (PR only)
         if: github.event_name == 'pull_request'
         run: |
           if [ "${{ steps.base.outputs.ready }}" = "true" ]; then
-            pnpm --filter @gofish/tests exec tsx scripts/bench.ts synthetic \
+            pnpm --filter @gofish/tests exec tsx scripts/bench.ts synthetic --max-n 10000 \
               --ab-dir /tmp/base-bench --ab-out /tmp/base-results.json
           else
             echo "No base worktree — running HEAD-only synthetic."
-            pnpm --filter @gofish/tests exec tsx scripts/bench.ts synthetic
+            pnpm --filter @gofish/tests exec tsx scripts/bench.ts synthetic --max-n 10000
           fi
 
       # main / manual leg: full corpus (default mode `all` = examples-js +
